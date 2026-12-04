@@ -1,14 +1,27 @@
 """
-GRPO Training with Stage-Aware Multi-Process Physics Reward
-============================================================
+GRPO Training with Hierarchical (per-principle) + Global Physics Reward
+======================================================================
 
-Dataset: stages.json from generate_stages_from_prompts.py
-    {"1": {"prompt": ..., "processes": [{"process_name": ..., "stages": [...]}]}}
+Implements the HiPhy training objective (paper Sec. 4.2, Eq. 5-8):
+
+  * Local hierarchical reward R_hier^(i) per physical principle i
+        (hiphy/rewards/local_reward_multi.py)
+  * Global reward R_global = HPSv2 + physical-commonsense + semantic-alignment
+        (hiphy/rewards/global_reward.py)
+
+Each rollout is scored into n + 1 reward streams (n principles + 1 global).
+The streams are passed to the trainer as separate reward functions so that each
+is normalized independently across the group (Eq. 7); `HierGRPOTrainer` then
+combines them as  A_global + (1/sqrt(n)) * sum_i A_hier^(i)  and applies a
+batch-level normalization (Eq. 8).
+
+Dataset: stages.json / .jsonl from the data_curation pipeline
+    {"prompt": [...chat...], "completion": [{"content": [{"process_name", "stages"}, ...]}]}
 
 Each training step:
   1. GRPO generates completions (text prompts)
-  2. VideoGenerator produces videos → FrameCache
-  3. StageAwareReward extracts stages via VLM, scores per-process
+  2. VideoGenerator produces videos -> FrameCache
+  3. StageAwareReward + GlobalVideoReward score each video
 
 Usage:
     python -m hiphy.training.train_grpo \
@@ -31,7 +44,7 @@ from typing import List, Optional, Union, Dict
 import wandb
 from datasets import Dataset
 from transformers import AutoModelForCausalLM
-from trl import GRPOConfig, ModelConfig, ScriptArguments, TrlParser, GRPOTrainer
+from trl import GRPOConfig, ModelConfig, ScriptArguments, TrlParser
 
 os.environ["HF_HOME"] = "data/.cache"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -39,9 +52,17 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 from hiphy.utils.video import VideoGenerator, FrameCache
 from hiphy.rewards.local_reward_multi import StageAwareReward
+from hiphy.rewards.global_reward import GlobalVideoReward
+from hiphy.training.hier_grpo_trainer import HierGRPOTrainer
 
 
-# ── Arguments ────────────────────────────────────────────────────────
+# Maximum number of concurrent physical principles per prompt. The dataset
+# contains 1-3 principles (81-frame videos), so 3 local slots is enough; absent
+# slots are reported as NaN and excluded from the per-stream stats and from n.
+MAX_PROCESS_SLOTS = 3
+
+
+# -- Arguments --------------------------------------------------------------
 
 @dataclass
 class VideoGenArgs:
@@ -73,12 +94,22 @@ class StageRewardArgs:
 
 
 @dataclass
+class GlobalRewardArgs:
+    global_vlm_model_path: str = field(default="Qwen/Qwen2.5-VL-7B-Instruct")
+    w_hps: float = field(default=0.33)
+    w_pc: float = field(default=0.33)
+    w_sa: float = field(default=0.33)
+    # Defaults to the local reward device; override to split across GPUs.
+    global_reward_device: str = field(default="cuda:5")
+
+
+@dataclass
 class ExperimentArgs:
     exp_name: str = field(default="stage_grpo")
     output_root: str = field(default="./checkpoints")
 
 
-# ── Dataset Loading ──────────────────────────────────────────────────
+# -- Dataset Loading --------------------------------------------------------
 
 def load_stages_dataset(file_path: str) -> Dataset:
     """
@@ -101,8 +132,8 @@ def load_stages_dataset(file_path: str) -> Dataset:
     Also supports stages.json: {"1": {"prompt": "...", "processes": [...]}}
 
     Returns HF Dataset with columns:
-        prompt      — chat messages list (passed directly to GRPO)
-        gt_stages   — JSON string of {"processes": [...]}
+        prompt      -- chat messages list (passed directly to GRPO)
+        gt_stages   -- JSON string of {"processes": [...]}
         num_processes
     """
     if file_path.endswith('.jsonl'):
@@ -129,7 +160,7 @@ def load_stages_dataset(file_path: str) -> Dataset:
         prompt = entry.get('prompt')
         completion = entry.get('completion')
 
-        # ── JSONL chat format ──
+        # -- JSONL chat format --
         # prompt is a list of messages, completion has the stages
         if isinstance(prompt, list) and completion is not None:
             # Extract the user's input text (last user message)
@@ -171,7 +202,7 @@ def load_stages_dataset(file_path: str) -> Dataset:
             })
             continue
 
-        # ── Flat format (stages.json) ──
+        # -- Flat format (stages.json) --
         # prompt is a string, processes is a list
         if isinstance(prompt, str):
             processes = entry.get('processes', [])
@@ -195,14 +226,14 @@ def load_stages_dataset(file_path: str) -> Dataset:
     return Dataset.from_list(records)
 
 
-# ── Main ─────────────────────────────────────────────────────────────
+# -- Main -------------------------------------------------------------------
 
 def main():
     parser = TrlParser((
         ScriptArguments, GRPOConfig, ModelConfig,
-        VideoGenArgs, StageRewardArgs, ExperimentArgs,
+        VideoGenArgs, StageRewardArgs, GlobalRewardArgs, ExperimentArgs,
     ))
-    script_args, training_args, model_args, v_args, sr_args, exp_args = \
+    script_args, training_args, model_args, v_args, sr_args, gr_args, exp_args = \
         parser.parse_args_and_config()
 
     # Training config
@@ -213,13 +244,21 @@ def main():
     training_args.per_device_train_batch_size = 8
     training_args.gradient_accumulation_steps = 2
     training_args.num_generations = 4
-    training_args.max_steps = 200
+    training_args.max_steps = 2000
     training_args.logging_steps = 10
     training_args.save_strategy = "steps"
     training_args.save_steps = 100
     training_args.num_train_epochs = 1
     training_args.bf16 = True
     training_args.report_to = "wandb"
+
+    # Reward streams are normalized independently across the group (Eq. 7);
+    # HierGRPOTrainer then combines them with the 1/sqrt(n) local rescaling and
+    # batch-level normalization (Eq. 8). `normalize_then_sum` keeps the parent's
+    # logged advantages consistent with that objective.
+    training_args.multi_objective_aggregation = "normalize_then_sum"
+    training_args.reward_weights = [1.0] * (1 + MAX_PROCESS_SLOTS)
+
     os.environ["WANDB_PROJECT"] = "stage-grpo"
 
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -228,11 +267,13 @@ def main():
     # Dedicated devices for video gen and reward (off the training GPUs)
     vg_device = v_args.video_gen_device
     rw_device = sr_args.reward_device
+    gr_device = gr_args.global_reward_device
 
-    # ── Components (only rank 0 loads video gen + reward) ────────
+    # -- Components (only rank 0 loads video gen + reward) --------
 
     video_generator = None
     stage_reward = None
+    global_reward = None
     frame_cache = None
 
     if local_rank == 0:
@@ -240,8 +281,8 @@ def main():
             model_id=v_args.video_model,
             device=vg_device,
             lora_checkpoint=v_args.video_init_lora,
-            lora_weight=v_args.video_lora_weight
-                    )
+            lora_weight=v_args.video_lora_weight,
+        )
 
         stage_reward = StageAwareReward(
             vlm_model_path=sr_args.vlm_model_path,
@@ -256,11 +297,19 @@ def main():
             w_process_coverage=sr_args.w_process_coverage,
         )
 
+        global_reward = GlobalVideoReward(
+            vlm_model_path=gr_args.global_vlm_model_path,
+            device=gr_device,
+            w_hps=gr_args.w_hps,
+            w_pc=gr_args.w_pc,
+            w_sa=gr_args.w_sa,
+        )
+
         frame_cache = FrameCache(video_generator, v_args.frame_skip)
 
     dataset = load_stages_dataset(script_args.dataset_name)
 
-    # ── Shared helpers ───────────────────────────────────────────
+    # -- Shared helpers -------------------------------------------
 
     def prepare_gen_kwargs(completions):
         return {
@@ -272,93 +321,118 @@ def main():
             'inference_steps': v_args.v_inference_steps,
         }
 
-    # ── Reward Functions ─────────────────────────────────────────
-    #
-    # GRPO passes extra dataset columns as kwargs.
-    # Our dataset has: prompt, gt_stages (JSON str), category, num_processes
-    # The trainer passes gt_stages=["...", "...", ...] for each sample in the batch.
+    def _captions_from_prompts(prompts):
+        captions = []
+        for p in prompts:
+            user_msg = ""
+            for msg in p:
+                if msg.get("role") == "user":
+                    user_msg = msg.get("content", "")
+            captions.append(user_msg)
+        return captions
 
-    def stage_reward_func(prompts, completions, gt_stages, **kwargs) -> List[float]:
-        """
-        Multi-process stage-aware physics reward.
-        Only rank 0 runs video gen + VLM scoring; results are broadcast to all ranks.
-        """
+    # -- Reward Functions -----------------------------------------
+    #
+    # Each rollout is scored into (1 + MAX_PROCESS_SLOTS) reward streams:
+    #   column 0            -> global reward R_global
+    #   columns 1..SLOTS    -> per-principle local rewards R_hier^(i)
+    # Absent local slots return NaN so they are excluded from the per-stream
+    # normalization and from n (the principle count) in HierGRPOTrainer.
+    #
+    # All streams are computed once per GRPO step (rank 0), cached, and
+    # broadcast to every rank.
+
+    _reward_cache = {}
+
+    def _compute_all_rewards(prompts, completions, gt_stages):
         import torch.distributed as dist
 
         B = len(completions)
+        cache_key = id(completions)  # unique per GRPO step
+        if cache_key in _reward_cache:
+            return _reward_cache[cache_key]
 
+        # [B, 1 + MAX_PROCESS_SLOTS] : col 0 global, cols 1.. local (NaN if absent)
         if local_rank == 0:
-            # ── Rank 0: generate video + compute reward ──────────
             video_generator.to_device(vg_device)
             stage_reward.to_device(rw_device)
+            global_reward.to_device(gr_device)
 
-            captions = []
-            for p in prompts:
-                user_msg = ""
-                for msg in p:
-                    if msg.get("role") == "user":
-                        user_msg = msg.get("content", "")
-                captions.append(user_msg)
-
+            captions = _captions_from_prompts(prompts)
             gen_kwargs = prepare_gen_kwargs(completions)
             frames = frame_cache.get_frames(gen_kwargs)
 
-            scores = []
-            per_process_scores = []
-
-            for i in range(len(captions)):
+            rows = []
+            log_local = []
+            log_global = []
+            for i in range(B):
                 gt_entry = json.loads(gt_stages[i])
-                result = stage_reward.score(
-                    video=frames[i],
-                    gt_entry=gt_entry,
-                    caption=captions[i],
+
+                local_res = stage_reward.score(
+                    video=frames[i], gt_entry=gt_entry, caption=captions[i],
                 )
-                proc_scores = {
-                    pr.process_name: pr.process_reward
-                    for pr in result.process_rewards
-                }
-                per_process_scores.append(proc_scores)
-                scores.append(result.total_reward)
+                proc_rewards = [pr.process_reward for pr in local_res.process_rewards]
 
-            # Logging
+                g = global_reward.score_fast(video=frames[i], caption=captions[i])
+
+                row = [g]
+                for s in range(MAX_PROCESS_SLOTS):
+                    row.append(proc_rewards[s] if s < len(proc_rewards) else float("nan"))
+                rows.append(row)
+
+                log_local.append({pr.process_name: pr.process_reward
+                                  for pr in local_res.process_rewards})
+                log_global.append(g)
+
             if wandb.run is not None:
+                finite_local = [v for r in rows for v in r[1:]
+                                if v == v]  # drop NaN
                 log_dict = {
-                    "rewards/stage_mean": np.mean(scores),
-                    "rewards/stage_min": min(scores),
-                    "rewards/stage_max": max(scores),
+                    "rewards/global_mean": float(np.mean(log_global)),
+                    "rewards/local_mean": float(np.mean(finite_local)) if finite_local else 0.0,
                 }
-                all_proc_names = set()
-                for ps in per_process_scores:
-                    all_proc_names.update(ps.keys())
-                for proc_name in all_proc_names:
-                    vals = [ps.get(proc_name, 0.0) for ps in per_process_scores]
-                    safe_name = proc_name.replace(" ", "_").replace("+", "plus")
-                    log_dict[f"rewards/proc_{safe_name}_mean"] = np.mean(vals)
-
-                coverages = []
-                for i in range(len(scores)):
-                    gt_entry = json.loads(gt_stages[i])
-                    n_gt = len(gt_entry.get('processes', []))
-                    n_present = sum(1 for pr in per_process_scores[i].values() if pr > 0)
-                    coverages.append(n_present / n_gt if n_gt > 0 else 0)
-                log_dict["rewards/process_coverage_mean"] = np.mean(coverages)
+                all_names = set()
+                for ps in log_local:
+                    all_names.update(ps.keys())
+                for name in all_names:
+                    vals = [ps.get(name, 0.0) for ps in log_local]
+                    safe = name.replace(" ", "_").replace("+", "plus")
+                    log_dict[f"rewards/proc_{safe}_mean"] = float(np.mean(vals))
                 wandb.log(log_dict)
 
             video_generator.to_cpu()
             stage_reward.to_cpu()
+            global_reward.to_cpu()
             torch.cuda.empty_cache()
 
-            scores_tensor = torch.tensor(scores, dtype=torch.float32, device=train_device)
+            rewards_tensor = torch.tensor(rows, dtype=torch.float32, device=train_device)
         else:
-            # ── Other ranks: wait for broadcast ──────────────────
-            scores_tensor = torch.zeros(B, dtype=torch.float32, device=train_device)
+            rewards_tensor = torch.zeros(
+                B, 1 + MAX_PROCESS_SLOTS, dtype=torch.float32, device=train_device
+            )
 
-        # Broadcast scores from rank 0 to all ranks
-        dist.broadcast(scores_tensor, src=0)
+        dist.broadcast(rewards_tensor, src=0)
 
-        return scores_tensor.tolist()
+        result = {i: rewards_tensor[i].tolist() for i in range(B)}
+        _reward_cache.clear()  # keep only the latest step
+        _reward_cache[cache_key] = result
+        return result
 
-    # ── Model ────────────────────────────────────────────────────
+    def _make_reward_func(col_idx: int, name: str):
+        def reward_func(prompts, completions, gt_stages, **kwargs) -> List[float]:
+            allr = _compute_all_rewards(prompts, completions, gt_stages)
+            return [allr[i][col_idx] for i in range(len(completions))]
+        reward_func.__name__ = name
+        return reward_func
+
+    # Column 0 = global, columns 1..MAX_PROCESS_SLOTS = local principles.
+    reward_funcs = [_make_reward_func(0, "global_reward")]
+    reward_funcs += [
+        _make_reward_func(1 + s, f"local_principle_{s}")
+        for s in range(MAX_PROCESS_SLOTS)
+    ]
+
+    # -- Model ----------------------------------------------------
 
     model = AutoModelForCausalLM.from_pretrained(
         model_args.model_name_or_path,
@@ -366,11 +440,11 @@ def main():
         device_map=None,
     )
 
-    # ── Trainer ──────────────────────────────────────────────────
+    # -- Trainer --------------------------------------------------
 
-    trainer = GRPOTrainer(
+    trainer = HierGRPOTrainer(
         model=model,
-        reward_funcs=[stage_reward_func],
+        reward_funcs=reward_funcs,
         args=training_args,
         train_dataset=dataset,
     )

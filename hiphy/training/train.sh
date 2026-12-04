@@ -1,18 +1,19 @@
 #!/bin/bash
-# ──────────────────────────────────────────────────────────────────────
+# ----------------------------------------------------------------------
 # Multi-GPU GRPO Training Launch Script
 #
-# GPU Layout (8x H200 example):
-#   GPUs 0-5 : DeepSpeed training (LLM forward/backward + optimizer)
-#   GPU 6    : Video generation (Wan2.1)
-#   GPU 7    : Reward model (VideoPhyRewardModel / mPLUG-Owl)
+# This example exposes 4 GPUs (re-indexed to cuda:0-3 by CUDA_VISIBLE_DEVICES):
+#   cuda:0-1 : DeepSpeed training (LLM forward/backward + optimizer)
+#   cuda:2   : Video generation (Wan2.1)
+#   cuda:3   : Reward scoring (local stage-aware VLM + global HPSv2/VLM judge)
 #
-# Adjust NUM_TRAIN_GPUS and the --video_gen_device / --reward_device
-# flags below to match your node.
-# ──────────────────────────────────────────────────────────────────────
+# Adjust NUM_TRAIN_GPUS and the --video_gen_device / --reward_device /
+# --global_reward_device flags below to match your node. The local and global
+# reward models can share a GPU (two 7B VLMs fit on an H200) or be split.
+# ----------------------------------------------------------------------
 export CUDA_VISIBLE_DEVICES=4,5,6,7
 
-NUM_TRAIN_GPUS=2  # GPUs 0-5 for training
+NUM_TRAIN_GPUS=2  # cuda:0-1 (after re-indexing) for training
 
 # Run from the repository root.
 accelerate launch \
@@ -25,4 +26,5 @@ accelerate launch \
     --model_name_or_path <path/to/sft-checkpoint> \
     --dataset_name data/stages_train_grpo_multi.jsonl \
     --video_gen_device cuda:2 \
-    --reward_device cuda:3
+    --reward_device cuda:3 \
+    --global_reward_device cuda:3
