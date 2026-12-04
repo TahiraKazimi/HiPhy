@@ -1,0 +1,59 @@
+# --- Vendored baseline repos (see README for clone instructions) ---
+/PhyT2V/
+/VBench/
+/WISA/
+/self-refine-video/
+/videorepa/
+
+# --- Unrelated project, excluded from this repo ---
+/leaves/
+/tomato/
+/results_plants/
+
+# --- Kept local-only, not part of the public release ---
+/hiphy/eval/
+/hiphy/analysis/
+/hiphy/ablations/
+
+# --- Legacy scratch workspace, superseded by hiphy/ (kept locally only) ---
+/scripts/
+/data_json/
+/output/
+/vbench_res/
+/stage_validation_vids/
+
+# --- Loose scratch data/results at repo root ---
+/balloon_pot.json
+/multiphysics_100_prompts.json
+/physics_prompts_simultaneous.json
+/physics_prompts_simultaneous_teaser.json
+/results_phyworld_phyt2v.json
+/output_image_edit_tomato_*.png
+/phyt2v.txt
+
+# --- Data & checkpoints (added separately, see data/README.md and checkpoints/README.md) ---
+/data/*
+!/data/README.md
+/checkpoints/*
+!/checkpoints/README.md
+/datasets/
+
+# --- Python / OS / tooling junk ---
+__pycache__/
+*.pyc
+.DS_Store
+*.egg-info/
+wandb/
+.ipynb_checkpoints/
+*.log
+
+# --- Large media / model artifacts ---
+*.mp4
+*.safetensors
+*.ckpt
+*.pt
+*.bin
+!checkpoints/README.md
+
+# --- Paper PDF, kept local-only ---
+*.pdf
